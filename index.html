@@ -31,6 +31,33 @@
 </head>
 <body>
 <main id="app"></main>
+<script id="worker-src" type="text/plain">
+const BLOCK = 64;
+function blockBytes(notes) { let bytes = 0; for (const note of notes) { for (let i = 0; i < note.length; i += BLOCK) { const block = note.slice(i, i + BLOCK); if (block.includes("#")) bytes += block.length; } } return bytes; }
+function lineBytes(notes) { let bytes = 0; for (const note of notes) { for (const line of note.split("\n")) if (line.includes("#")) bytes += line.length + 1; return bytes; }
+self.onmessage = (event) => {
+  const count = event.data.count || 800;
+  const before = [], after = [];
+  for (let i = 0; i < count; i++) {
+    const line = ("satir " + i + " ").repeat(8);
+    const body = line + "\n" + line + "\n" + line + "\n";
+    before.push(body);
+    after.push(i % 17 === 0 ? body.replace("satir", "satir#") : body);
+  }
+  const t0 = performance.now();
+  let lineTouched = 0;
+  for (let i = 0; i < before.length; i++) {
+    const b = before[i].split("\n"), a = after[i].split("\n"), changed = [];
+    for (let j = 0; j < a.length; j++) if (a[j] !== b[j]) changed.push(a[j]);
+    lineTouched += changed.join("\n").length;
+  }
+  const lineMs = performance.now() - t0;
+  const t1 = performance.now();
+  const payload = blockBytes(after);
+  const blockMs = performance.now() - t1;
+  self.postMessage({ count, lineMs: Math.round(lineMs * 100) / 100, blockMs: Math.round(blockMs * 100) / 100, linePayload: lineBytes(after), blockPayload: payload, lineTouched });
+};
+</script>
 <script>
 const ITERS = 600000;
 const MAX = 15 * 1024 * 1024;
@@ -299,13 +326,14 @@ function lab() {
     out.replaceChildren();
     const cases = [concurrent(), offlineCase(), skewCase(), lossCase()];
     for (const r of cases) out.append(el(`<p class="card"><span class="${r.pass ? "ok" : "danger"}">${r.pass ? "geçti" : "kaldı"}</span> · ${r.name}. ${r.detail}</p>`));
-    const worker = new Worker("public/sync-worker.js");
+    const workerUrl = URL.createObjectURL(new Blob([document.getElementById("worker-src").textContent], { type: "text/javascript" }));
+    const worker = new Worker(workerUrl);
     worker.onmessage = (event) => {
       const d = event.data;
       out.append(el(`<p class="muted">${d.count} not. Satır diff ${d.lineMs} ms / ${d.linePayload} bayt. Blok diff ${d.blockMs} ms / ${d.blockPayload} bayt. Bu tarayıcının ölçümü.</p>`));
       worker.terminate();
     };
-    worker.onerror = () => out.append(el('<p class="danger">Worker yüklenemedi. public/sync-worker.js ile aynı klasörde aç.</p>'));
+    worker.onerror = () => out.append(el('<p class="danger">Ölçüm işçisi başlamadı.</p>'));
     worker.postMessage({ count: 800 });
   };
   box.append(run, out, el('<p class="muted">Sınır: 15 MB. Üçüncü kişi yok. 10.000 not iddiası yok.</p>'));
