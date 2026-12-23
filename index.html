@@ -34,7 +34,7 @@
 <script id="worker-src" type="text/plain">
 const BLOCK = 64;
 function blockBytes(notes) { let bytes = 0; for (const note of notes) { for (let i = 0; i < note.length; i += BLOCK) { const block = note.slice(i, i + BLOCK); if (block.includes("#")) bytes += block.length; } } return bytes; }
-function lineBytes(notes) { let bytes = 0; for (const note of notes) { for (const line of note.split("\n")) if (line.includes("#")) bytes += line.length + 1; return bytes; }
+function lineBytes(notes) { let bytes = 0; for (const note of notes) { for (const line of note.split("\n")) { if (line.includes("#")) bytes += line.length + 1; } } return bytes; }
 self.onmessage = (event) => {
   const count = event.data.count || 800;
   const before = [], after = [];
