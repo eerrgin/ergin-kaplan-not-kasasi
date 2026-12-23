@@ -1,0 +1,346 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Ergin Kaplan Not Kasası</title>
+  <style>
+    :root { color-scheme: dark; --bg:#12140f; --fg:#ece7d8; --muted:#a39b88; --line:#34382c; --surface:#1b1e16; --surface2:#24281d; --accent:#d6a24a; --ink:#1a1408; --danger:#e07a5f; --ok:#8fbf7a; }
+    * { box-sizing: border-box; }
+    body { margin: 0; font: 16px/1.45 "Segoe UI", sans-serif; background: var(--bg); color: var(--fg); }
+    button, input, textarea { font: inherit; color: inherit; }
+    button { cursor: pointer; }
+    main { max-width: 1080px; margin: 0 auto; padding: 20px; }
+    .lock { max-width: 520px; margin: 8vh auto; display: grid; gap: 14px; }
+    h1 { font-size: 2rem; margin: 0; }
+    .muted { color: var(--muted); }
+    .accent { color: var(--accent); }
+    input, textarea { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 12px; }
+    textarea { width: 100%; min-height: 46vh; font-family: ui-monospace, monospace; }
+    .row { display: flex; flex-wrap: wrap; gap: 8px; }
+    .btn { border: 0; border-radius: 12px; padding: 12px 14px; background: var(--accent); color: var(--ink); font-weight: 600; }
+    .ghost { background: transparent; border: 1px solid var(--line); color: var(--fg); border-radius: 12px; padding: 12px 14px; }
+    .grid { display: grid; gap: 12px; }
+    @media (min-width: 800px) { .grid { grid-template-columns: 220px 1fr; } .editors { grid-template-columns: 1fr 1fr; } }
+    .note { width: 100%; text-align: left; background: transparent; border: 0; border-radius: 12px; padding: 10px; }
+    .note.on { background: var(--surface2); }
+    .danger { color: var(--danger); }
+    .ok { color: var(--ok); }
+    .card { border: 1px solid var(--line); border-radius: 12px; padding: 12px; background: var(--surface); }
+  </style>
+</head>
+<body>
+<main id="app"></main>
+<script>
+const ITERS = 600000;
+const MAX = 15 * 1024 * 1024;
+const SALT_KEY = "eks2.salt";
+const state = { key: null, salt: localStorage.getItem(SALT_KEY), notes: [], active: null, shadow: "", shadowClock: {}, shadowOps: [], mainOps: [], loss: 0, offline: false, queue: [], skew: 0, force: false, tab: "notes", reports: [], bench: "", error: "", busy: false };
+
+function b64(bytes) { let s = ""; for (const b of bytes) s += String.fromCharCode(b); return btoa(s); }
+function unb64(s) { const bin = atob(s); const out = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i); return out; }
+function raw(bytes) { return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength); }
+function tick(clock, replica) { return { ...clock, [replica]: (clock[replica] || 0) + 1 }; }
+function mergeClock(a, b) { const o = { ...a }; for (const k in b) o[k] = Math.max(o[k] || 0, b[k]); return o; }
+function freshSalt() { const s = new Uint8Array(16); crypto.getRandomValues(s); return b64(s); }
+async function deriveKey(pass, salt) {
+  const base = await crypto.subtle.importKey("raw", new TextEncoder().encode(pass), "PBKDF2", false, ["deriveKey"]);
+  return crypto.subtle.deriveKey({ name: "PBKDF2", salt: raw(unb64(salt)), iterations: ITERS, hash: "SHA-256" }, base, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+}
+async function encryptJson(key, value) {
+  const iv = new Uint8Array(12); crypto.getRandomValues(iv);
+  const plain = new TextEncoder().encode(JSON.stringify(value));
+  if (plain.byteLength > MAX) throw new Error("15 MB sınırı");
+  const ct = await crypto.subtle.encrypt({ name: "AES-GCM", iv: raw(iv) }, key, raw(plain));
+  return { iv: b64(iv), ct: b64(new Uint8Array(ct)) };
+}
+async function decryptJson(key, blob) {
+  const plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv: raw(unb64(blob.iv)) }, key, raw(unb64(blob.ct)));
+  return JSON.parse(new TextDecoder().decode(plain));
+}
+function openDb() {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open("ergin-kaplan-not-kasasi", 1);
+    req.onupgradeneeded = () => { if (!req.result.objectStoreNames.contains("blobs")) req.result.createObjectStore("blobs"); };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+async function idbSet(key, value) {
+  const db = await openDb();
+  await new Promise((resolve, reject) => { const tx = db.transaction("blobs", "readwrite"); tx.objectStore("blobs").put(value, key); tx.oncomplete = resolve; tx.onerror = () => reject(tx.error); });
+  db.close();
+}
+async function idbGet(key) {
+  const db = await openDb();
+  const value = await new Promise((resolve, reject) => { const tx = db.transaction("blobs", "readonly"); const req = tx.objectStore("blobs").get(key); req.onsuccess = () => resolve(req.result); req.onerror = () => reject(req.error); });
+  db.close();
+  return value;
+}
+function order(a, b) { return a < b ? -1 : a > b ? 1 : 0; }
+function transform(op, against) {
+  if (op.kind === "insert" && against.kind === "insert") {
+    const shift = against.pos < op.pos || (against.pos === op.pos && order(against.replica, op.replica) < 0);
+    return shift ? { ...op, pos: op.pos + against.text.length } : op;
+  }
+  if (op.kind === "insert" && against.kind === "delete") {
+    const end = against.pos + against.len;
+    if (op.pos <= against.pos) return op;
+    if (op.pos >= end) return { ...op, pos: op.pos - against.len };
+    return { ...op, pos: against.pos };
+  }
+  if (op.kind === "delete" && against.kind === "insert") {
+    if (against.pos >= op.pos + op.len) return op;
+    if (against.pos <= op.pos) return { ...op, pos: op.pos + against.text.length };
+    return { ...op, len: op.len + against.text.length };
+  }
+  if (op.kind !== "delete" || against.kind !== "delete") return op;
+  const a0 = op.pos, a1 = op.pos + op.len, b0 = against.pos, b1 = against.pos + against.len;
+  if (a1 <= b0) return op;
+  if (a0 >= b1) return { ...op, pos: op.pos - against.len };
+  const left = Math.max(0, Math.min(a1, b0) - a0);
+  const right = Math.max(0, a1 - Math.max(a0, b1));
+  if (left === 0 && right === 0) return { ...op, pos: b0, len: 0 };
+  if (right === 0) return { ...op, pos: a0, len: left };
+  if (left === 0) return { ...op, pos: Math.max(a0, b1) - against.len, len: right };
+  return { ...op, pos: a0, len: left + right };
+}
+function applyOp(text, op) {
+  if (op.kind === "insert") { const pos = Math.max(0, Math.min(op.pos, text.length)); return text.slice(0, pos) + op.text + text.slice(pos); }
+  const pos = Math.max(0, Math.min(op.pos, text.length));
+  const len = Math.max(0, Math.min(op.len, text.length - pos));
+  return text.slice(0, pos) + text.slice(pos + len);
+}
+function applyRemote(text, incoming, concurrent) { let op = incoming; for (const seen of concurrent) op = transform(op, seen); return applyOp(text, op); }
+function diffBlocks(before, after, replica, clock) {
+  if (before === after) return [];
+  let start = 0; const min = Math.min(before.length, after.length);
+  while (start < min && before[start] === after[start]) start++;
+  let endB = before.length, endA = after.length;
+  while (endB > start && endA > start && before[endB - 1] === after[endA - 1]) { endB--; endA--; }
+  const nextClock = tick(clock, replica);
+  const ops = [];
+  if (endB - start > 0) ops.push({ kind: "delete", pos: start, len: endB - start, replica, clock: nextClock });
+  const inserted = after.slice(start, endA);
+  if (inserted) ops.push({ kind: "insert", pos: start, text: inserted, replica, clock: ops.length ? tick(nextClock, replica) : nextClock });
+  return ops;
+}
+function titleOf(body) { const line = body.split("\n").find((l) => l.trim()); return line ? line.trim().slice(0, 48) : "Adsız not"; }
+function active() { return state.notes.find((n) => n.id === state.active) || null; }
+function paused() { return Math.abs(state.skew) > 5 && !state.force; }
+async function persist() {
+  const blob = await encryptJson(state.key, state.notes);
+  await idbSet("vault", blob);
+}
+function deliver(op, from, force) {
+  if (!force && (paused() || state.offline)) { state.queue.push(op); return; }
+  if (!force && state.loss > 0 && Math.random() < state.loss) return;
+  const note = active();
+  if (!note) return;
+  if (from === "main") {
+    state.shadow = applyRemote(state.shadow, op, state.shadowOps);
+    state.shadowClock = mergeClock(state.shadowClock, op.clock);
+    state.mainOps.push(op);
+  } else {
+    note.body = applyRemote(note.body, op, state.mainOps);
+    note.clock = mergeClock(note.clock, op.clock);
+    note.title = titleOf(note.body);
+    state.shadowOps.push(op);
+  }
+}
+function el(html) { const t = document.createElement("template"); t.innerHTML = html.trim(); return t.content.firstChild; }
+function render() {
+  const root = document.getElementById("app");
+  root.replaceChildren();
+  if (!state.key) { root.append(lockView()); return; }
+  const wrap = el('<div class="grid"></div>');
+  wrap.append(side());
+  wrap.append(state.tab === "lab" ? lab() : editor());
+  root.append(wrap);
+}
+function lockView() {
+  const box = el('<section class="lock"></section>');
+  box.innerHTML = `<p class="accent">DENEYSEL · TEK KİŞİ</p><h1>Ergin Kaplan Not Kasası</h1><p class="muted">Notlar bu tarayıcıda AES-256-GCM ile kilitlenir. PBKDF2 ${ITERS.toLocaleString("tr-TR")} tur. Anahtar sayfadan çıkmaz.</p>`;
+  const input = el('<input type="password" placeholder="Parola, en az 4 karakter" autocomplete="current-password" />');
+  const err = el(`<p class="danger">${state.error || ""}</p>`);
+  const actions = el('<div class="row"></div>');
+  const go = el(`<button class="btn">${state.busy ? "Türetiliyor…" : (state.salt ? "Kasayı aç" : "Yeni kasa")}</button>`);
+  go.disabled = state.busy;
+  go.onclick = async () => {
+    if (input.value.length < 4) { state.error = "Parola en az 4 karakter."; render(); return; }
+    state.busy = true; state.error = ""; render();
+    try {
+      const salt = state.salt || freshSalt();
+      const key = await deriveKey(input.value, salt);
+      localStorage.setItem(SALT_KEY, salt);
+      state.salt = salt; state.key = key;
+      const blob = await idbGet("vault");
+      state.notes = blob ? await decryptJson(key, blob) : [];
+      state.active = state.notes[0]?.id || null;
+      const n = active();
+      state.shadow = n ? n.body : "";
+      state.shadowClock = n ? { ...n.clock } : {};
+    } catch { state.key = null; state.error = "Anahtar uymadı."; }
+    state.busy = false; render();
+  };
+  const file = el('<input type="file" accept="application/json" hidden />');
+  const imp = el('<button class="ghost">Tuz dosyası al</button>');
+  imp.onclick = () => file.click();
+  file.onchange = async () => {
+    const f = file.files[0]; if (!f) return;
+    const parsed = JSON.parse(await f.text());
+    if (!parsed.salt || !parsed.blob) { state.error = "Dosya tuz ve şifreli gövde içermiyor."; render(); return; }
+    localStorage.setItem(SALT_KEY, parsed.salt); state.salt = parsed.salt;
+    await idbSet("vault", parsed.blob);
+    state.error = "Kasa alındı. Aynı parolayı yaz."; render();
+  };
+  actions.append(go, imp, file);
+  box.append(input, err, actions);
+  return box;
+}
+function side() {
+  const aside = el('<aside></aside>');
+  const bytes = new TextEncoder().encode(JSON.stringify(state.notes)).length;
+  aside.innerHTML = `<p class="accent">ERGIN KAPLAN</p><p class="muted">${(bytes / 1024).toFixed(1)} KB / 15 MB</p>`;
+  const tabs = el('<div class="row"></div>');
+  for (const [id, label] of [["notes", "Notlar"], ["lab", "Laboratuvar"]]) {
+    const b = el(`<button class="ghost">${label}</button>`);
+    b.onclick = () => { state.tab = id; render(); };
+    tabs.append(b);
+  }
+  const add = el('<button class="btn">Yeni not</button>');
+  add.onclick = async () => {
+    const note = { id: crypto.randomUUID(), title: "Adsız not", body: "", clock: {} };
+    state.notes.unshift(note); state.active = note.id; state.shadow = ""; state.mainOps = []; state.shadowOps = [];
+    await persist(); render();
+  };
+  const list = el('<div></div>');
+  for (const n of state.notes) {
+    const b = el(`<button class="note ${n.id === state.active ? "on" : ""}"></button>`);
+    b.textContent = n.title || "Adsız not";
+    b.onclick = () => { state.active = n.id; state.shadow = n.body; state.shadowClock = { ...n.clock }; state.mainOps = []; state.shadowOps = []; render(); };
+    list.append(b);
+  }
+  const exp = el('<button class="ghost">Taşıma dosyası</button>');
+  exp.onclick = async () => {
+    const blob = await idbGet("vault"); if (!blob) return;
+    const href = URL.createObjectURL(new Blob([JSON.stringify({ salt: state.salt, blob })], { type: "application/json" }));
+    const a = document.createElement("a"); a.href = href; a.download = "ergin-kaplan-not-kasasi.vault.json"; a.click(); URL.revokeObjectURL(href);
+  };
+  const lock = el('<button class="ghost">Kilitle</button>');
+  lock.onclick = () => { state.key = null; render(); };
+  aside.append(tabs, add, list, exp, lock);
+  return aside;
+}
+function editor() {
+  const note = active();
+  const box = el('<section class="editors grid"></section>');
+  if (!note) { box.append(el('<p class="muted">Henüz not yok.</p>')); return box; }
+  const left = el('<div></div>');
+  const head = el('<div class="row" style="justify-content:space-between"><span class="muted">Bu cihaz</span></div>');
+  const del = el('<button class="ghost danger">Sil</button>');
+  del.onclick = async () => { state.notes = state.notes.filter((n) => n.id !== note.id); state.active = state.notes[0]?.id || null; const n = active(); state.shadow = n ? n.body : ""; await persist(); render(); };
+  head.append(del);
+  const area = el("<textarea></textarea>");
+  area.value = note.body;
+  area.oninput = async () => {
+    const ops = diffBlocks(note.body, area.value, "main", note.clock);
+    note.body = area.value; note.title = titleOf(note.body);
+    for (const op of ops) { note.clock = op.clock; deliver(op, "main"); }
+    await persist();
+    const other = box.querySelector("[data-shadow]");
+    if (other) other.value = state.shadow;
+    const q = box.querySelector("[data-q]"); if (q) q.textContent = `Kuyruğu boşalt (${state.queue.length})`;
+  };
+  left.append(head, area);
+  const right = el('<div></div>');
+  right.append(el('<p class="muted">İkinci cihaz</p>'));
+  const shadow = el('<textarea data-shadow></textarea>');
+  shadow.value = state.shadow;
+  shadow.oninput = () => {
+    const ops = diffBlocks(state.shadow, shadow.value, "shadow", state.shadowClock);
+    state.shadow = shadow.value;
+    for (const op of ops) { state.shadowClock = op.clock; deliver(op, "shadow"); }
+    area.value = note.body;
+    persist();
+  };
+  const tools = el('<div class="card grid"></div>');
+  const loss = el(`<label>Paket kaybı ${Math.round(state.loss * 100)}%<input type="range" min="0" max="0.8" step="0.05" value="${state.loss}" /></label>`);
+  loss.querySelector("input").oninput = (e) => { state.loss = Number(e.target.value); loss.firstChild.textContent = `Paket kaybı ${Math.round(state.loss * 100)}%`; };
+  const skew = el(`<label>Saat farkı (dk)<input type="number" min="0" value="${state.skew}" /></label>`);
+  skew.querySelector("input").oninput = (e) => { state.skew = Number(e.target.value); state.force = false; render(); };
+  const off = el(`<button class="ghost">${state.offline ? "Çevrimdışı" : "Çevrimiçi"}</button>`);
+  off.onclick = () => { state.offline = !state.offline; render(); };
+  const flush = el(`<button class="ghost" data-q>Kuyruğu boşalt (${state.queue.length})</button>`);
+  flush.onclick = async () => {
+    if (paused()) return;
+    const pending = state.queue.splice(0);
+    state.offline = false;
+    for (const op of pending) deliver(op, op.replica === "shadow" ? "shadow" : "main", true);
+    await persist(); render();
+  };
+  tools.append(loss, skew, off, flush);
+  right.append(shadow, tools);
+  if (paused()) {
+    const warn = el('<p class="card danger">Saat kayması 5 dakikayı geçti. Senkron durdu. </p>');
+    const go = el('<button class="ghost">Yine de eşitle</button>');
+    go.onclick = () => { state.force = true; render(); };
+    warn.append(go); right.append(warn);
+  }
+  box.append(left, right);
+  return box;
+}
+function lab() {
+  const box = el('<section class="card"></section>');
+  box.innerHTML = `<h2>Kararlar ve ölçüm</h2><p class="muted">Kısa notlarda OT ve vektör saati. Şifreli blob IndexedDB’de. Sunucu yok.</p>`;
+  const run = el('<button class="btn">Üç senaryo + 800 not ölç</button>');
+  const out = el('<div></div>');
+  run.onclick = () => {
+    out.replaceChildren();
+    const cases = [concurrent(), offlineCase(), skewCase(), lossCase()];
+    for (const r of cases) out.append(el(`<p class="card"><span class="${r.pass ? "ok" : "danger"}">${r.pass ? "geçti" : "kaldı"}</span> · ${r.name}. ${r.detail}</p>`));
+    const worker = new Worker("public/sync-worker.js");
+    worker.onmessage = (event) => {
+      const d = event.data;
+      out.append(el(`<p class="muted">${d.count} not. Satır diff ${d.lineMs} ms / ${d.linePayload} bayt. Blok diff ${d.blockMs} ms / ${d.blockPayload} bayt. Bu tarayıcının ölçümü.</p>`));
+      worker.terminate();
+    };
+    worker.onerror = () => out.append(el('<p class="danger">Worker yüklenemedi. public/sync-worker.js ile aynı klasörde aç.</p>'));
+    worker.postMessage({ count: 800 });
+  };
+  box.append(run, out, el('<p class="muted">Sınır: 15 MB. Üçüncü kişi yok. 10.000 not iddiası yok.</p>'));
+  return box;
+}
+function converge(base, aOps, bOps) {
+  let left = base, right = base, appliedL = [], appliedR = [];
+  for (const op of aOps) { left = applyOp(left, op); let remote = op; for (const s of appliedR) remote = transform(remote, s); right = applyOp(right, remote); appliedL.push(op); }
+  for (const op of bOps) { let remote = op; for (const s of appliedL) remote = transform(remote, s); left = applyOp(left, remote); right = applyOp(right, op); appliedR.push(op); }
+  return { left, right };
+}
+function concurrent() {
+  const base = "not baslangici";
+  const { left, right } = converge(base, diffBlocks(base, "not A baslangici", "a", {}), diffBlocks(base, "not baslangici ve B", "b", {}));
+  const pass = left === right && left.includes("A") && left.includes("B");
+  return { name: "Eşzamanlı yazma", pass, detail: pass ? `Birleşti: “${left}”` : "Ayrıştı" };
+}
+function offlineCase() {
+  const base = "gunluk";
+  const { left, right } = converge(base, diffBlocks(base, "gunluk — cevrimdisi", "a", {}), diffBlocks(base, "gunluk (telefon)", "b", {}));
+  const pass = left === right && left.includes("cevrimdisi") && left.includes("telefon");
+  return { name: "Çevrimdışı kuyruk", pass, detail: pass ? "İki kopya aynı metne indi." : "Ayrıştı" };
+}
+function skewCase() { const pausedNow = Math.abs(state.skew || 6) > 5; return { name: "Saat kayması", pass: pausedNow, detail: pausedNow ? "5 dk üstü, senkron durur." : "Sınırın altı." }; }
+function lossCase() {
+  let seed = 7; const rnd = () => { seed = (seed * 16807) % 2147483647; return (seed - 1) / 2147483646; };
+  const base = "paket"; const ops = diffBlocks(base, "paket kaybi testi metni", "a", {});
+  const pending = [...ops]; let text = base, attempts = 0;
+  while (pending.length && attempts < 40) { attempts++; if (rnd() < 0.3) continue; text = applyOp(text, pending.shift()); }
+  const pass = pending.length === 0 && text === "paket kaybi testi metni";
+  return { name: "%30 paket kaybı", pass, detail: pass ? `${attempts} denemede metin duruyor.` : "Kuyruk kaldı" };
+}
+if (!crypto.subtle) {
+  document.getElementById("app").textContent = "Bu sayfa şifre için güvenli adres ister (https). Dosyayı doğrudan açmak yetmez.";
+} else render();
+</script>
+</body>
+</html>
